@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Camera Chess</title>
+<meta name="claude:search" content="Play chess on a real board against a bot using your camera. Mark the board corners, let it identify the pieces, then follow the highlighted bot moves. A green tournament-mat styled over-the-board chess app.">
+<style>
+:root{--bg:#eef0e6;--ink:#17261d;--mat:#2f6b4a;--paper:#fff;--hi:#f2b705}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#122018;--ink:#e8eee4;--mat:#5fa57c;--paper:#1c2e23;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#122018;--ink:#e8eee4;--mat:#5fa57c;--paper:#1c2e23;color-scheme:dark}
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{margin:0 0 4px;font:700 28px Georgia,serif}
+#msg{font-weight:600;min-height:3em}
+button,select,.file{font:inherit;padding:10px 14px;border-radius:6px;border:2px solid var(--mat);background:var(--paper);color:var(--ink);cursor:pointer}
+button.go{background:var(--mat);color:var(--bg)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+canvas{width:100%;border-radius:6px;background:#0003;touch-action:manipulation}
+#board{display:grid;grid-template-columns:repeat(8,1fr);border:4px solid var(--mat);margin-top:10px}
+#board div{aspect-ratio:1;display:flex;align-items:center;justify-content:center;font-size:min(8.5vw,48px);background:#e9e4cf;color:#111;cursor:pointer}
+#board div.d{background:#7fa18a}
+#board div.hl{background:var(--hi)}
+#list{font-size:14px;columns:2;padding-left:18px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Camera Chess</h1>
+<p id="msg">Set up your pieces on a real board. Take your time, then start the camera.</p>
+<div class="row" id="start">
+<button class="go" id="cam">Start camera</button>
+<label class="file">Use a photo instead<input type="file" id="photo" accept="image/*" capture="environment" hidden></label>
+</div>
+<canvas id="view" hidden></canvas>
+<div class="row" id="setup" hidden>
+<button id="redo">Redo corners</button>
+<select id="side"><option value="w">I play White</option><option value="b">I play Black</option></select>
+<select id="turn"><option value="w">White moves first</option><option value="b">Black moves first</option></select>
+<button class="go" id="scan">Identify pieces</button>
+<button id="std">Use standard setup</button>
+</div>
+<div class="row" id="review" hidden><button class="go" id="play">Pieces are right, play</button></div>
+<div class="row" id="game" hidden>
+<button class="go" id="act"></button>
+<select id="level"><option value="1">Easy bot</option><option value="2" selected>Medium bot</option><option value="3">Hard bot</option></select>
+<label class="file" id="again" hidden>New photo<input type="file" id="photo2" accept="image/*" capture="environment" hidden></label>
+</div>
+<div id="board" hidden></div>
+<ul id="list"></ul>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),F='abcdefgh';
+const NAME={p:'Pawn',n:'Knight',b:'Bishop',r:'Rook',q:'Queen',k:'King'},GLYPH={p:'♟',n:'♞',b:'♝',r:'♜',q:'♛',k:'♚'};
+const view=$('view'),vx=view.getContext('2d'),raw=document.createElement('canvas'),rx=raw.getContext('2d',{willReadFrequently:true});
+let src=null,pts=[],pos={},game=null,me='w',mode='idle',hint=null,sel=null,ref=null;
+const say=t=>$('msg').textContent=t;
+
+function begin(s){
+  src=s;if(!game)pts=[];
+  view.hidden=false;$('start').hidden=true;
+  if(!game){mode='corners';$('setup').hidden=false;say('Sit your side at the bottom. Tap the 4 outer corners of the playing squares: top left, top right, bottom right, bottom left.');}
+}
+$('cam').onclick=async()=>{
+  try{
+    const v=document.createElement('video');
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
+    v.muted=true;v.playsInline=true;await v.play();begin(v);
+  }catch(e){say('Camera isn’t available here. Open this page in Safari or Chrome and allow the camera, or use a photo.');}
+};
+function load(e){
+  const f=e.target.files[0];if(!f)return;
+  const i=new Image();
+  i.onload=()=>{
+    const moving=game&&mode==='mine';
+    begin(i);
+    if(game){ mode=game.mode||mode; say('New photo loaded. If the camera or board moved, tap Redo corners.'); if(moving)setTimeout(detect,200); }
+  };
+  i.src=URL.createObjectURL(f);
+}
+$('photo').onchange=$('photo2').onchange=load;
+
+// map board coords (0..1) to image pixels
+function H(u,v){
+  const [a,b,c,d]=pts;
+  const sx=a.x-b.x+c.x-d.x,sy=a.y-b.y+c.y-d.y,x1=b.x-c.x,x2=d.x-c.x,y1=b.y-c.y,y2=d.y-c.y;
+  const den=x1*y2-x2*y1,g=(sx*y2-x2*sy)/den,h=(x1*sy-sx*y1)/den,w=g*u+h*v+1;
+  return {x:((b.x-a.x+g*b.x)*u+(d.x-a.x+h*d.x)*v+a.x)/w,y:((b.y-a.y+g*b.y)*u+(d.y-a.y+h*d.y)*v+a.y)/w};
+}
+// screen cell (col,row) <-> square name
+const sq=(c,r)=>me==='w'?F[c]+(8-r):F[7-c]+(r+1);
+const cell=s=>me==='w'?[F.indexOf(s[0]),8-s[1]]:[7-F.indexOf(s[0]),s[1]-1];
+
+function draw(){
+  requestAnimationFrame(draw);
+  if(!src)return;
+  const w=src.videoWidth||src.naturalWidth,h=src.videoHeight||src.naturalHeight;if(!w)return;
+  const k=Math.min(1,960/w);
+  if(raw.width!==Math.round(w*k)){raw.width=view.width=Math.round(w*k);raw.height=view.height=Math.round(h*k);}
+  rx.drawImage(src,0,0,raw.width,raw.height);vx.drawImage(raw,0,0);
+  vx.lineWidth=2;vx.strokeStyle='#f2b705';vx.fillStyle='#f2b705';
+  pts.forEach(p=>{vx.beginPath();vx.arc(p.x,p.y,7,0,7);vx.fill();});
+  if(pts.length<4)return;
+  for(let i=0;i<=8;i++)for(const [a,b] of [[H(i/8,0),H(i/8,1)],[H(0,i/8),H(1,i/8)]]){vx.beginPath();vx.moveTo(a.x,a.y);vx.lineTo(b.x,b.y);vx.globalAlpha=.4;vx.stroke();vx.globalAlpha=1;}
+  if(hint){
+    const mid=[hint.from,hint.to].map((s,i)=>{
+      const [c,r]=cell(s),q=[[0,0],[1,0],[1,1],[0,1]].map(([x,y])=>H((c+x)/8,(r+y)/8));
+      vx.beginPath();q.forEach(p=>vx.lineTo(p.x,p.y));vx.closePath();
+      vx.fillStyle=i?'rgba(255,80,40,.55)':'rgba(242,183,5,.55)';vx.fill();
+      return H((c+.5)/8,(r+.5)/8);
+    });
+    vx.lineWidth=6;vx.strokeStyle='#fff';vx.beginPath();vx.moveTo(mid[0].x,mid[0].y);vx.lineTo(mid[1].x,mid[1].y);vx.stroke();
+    vx.fillStyle='#fff';vx.beginPath();vx.arc(mid[1].x,mid[1].y,10,0,7);vx.fill();
+  }
+}
+draw();
+view.onclick=e=>{
+  if(pts.length>3)return;
+  const b=view.getBoundingClientRect();
+  pts.push({x:(e.clientX-b.left)*view.width/b.width,y:(e.clientY-b.top)*view.height/b.height});
+  if(pts.length===4){
+    say('Grid placed. Check it lines up with your squares.'+(game?'':' Then choose your colour and identify the pieces.'));
+    if(game)ref=warp();
+  }
+};
+$('redo').onclick=()=>{pts=[];say('Tap the corners: top left, top right, bottom right, bottom left.');};
+
+function warp(){
+  const N=640,c=document.createElement('canvas');c.width=c.height=N;
+  const x=c.getContext('2d'),out=x.createImageData(N,N),s=rx.getImageData(0,0,raw.width,raw.height).data;
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const p=H(i/N,j/N),o=(Math.max(0,Math.min(raw.height-1,p.y|0))*raw.width+Math.max(0,Math.min(raw.width-1,p.x|0)))*4,d=(j*N+i)*4;
+    out.data[d]=s[o];out.data[d+1]=s[o+1];out.data[d+2]=s[o+2];out.data[d+3]=255;
+  }
+  x.putImageData(out,0,0);return c;
+}
+function render(){
+  const el=$('board');el.hidden=false;el.textContent='';
+  for(let r=0;r<8;r++)for(let c=0;c<8;c++){
+    const s=sq(c,r),p=game?game.get(s):pos[s],d=document.createElement('div');
+    d.className=(r+c)%2?'d':'';
+    if(s===sel||hint&&(s===hint.from||s===hint.to))d.className='hl';
+    if(p){d.textContent=GLYPH[p.type]+'\uFE0E';d.style.color=p.color==='w'?'#fff':'#111';if(p.color==='w')d.style.textShadow='0 0 3px #000,0 0 2px #000';}
+    d.title=s;d.onclick=()=>tap(s);el.appendChild(d);
+  }
+  $('list').textContent='';
+  if(!game)for(const s of Object.keys(pos).sort()){
+    const li=document.createElement('li');li.textContent=(pos[s].color==='w'?'White ':'Black ')+NAME[pos[s].type]+' on '+s;$('list').appendChild(li);
+  }
+}
+function review(){
+  mode='review';$('review').hidden=false;render();
+  say('Here’s what I think is on the board. Tap any wrong square to cycle through pieces.');
+}
+function ready(){
+  if(pts.length<4){say('Tap all 4 board corners on the picture first.');return false;}
+  me=$('side').value;return true;
+}
+$('std').onclick=()=>{
+  me=$('side').value;pos={};
+  [...'rnbqkbnr'].forEach((t,i)=>{
+    pos[F[i]+1]={type:t,color:'w'};pos[F[i]+2]={type:'p',color:'w'};
+    pos[F[i]+7]={type:'p',color:'b'};pos[F[i]+8]={type:t,color:'b'};
+  });review();
+};
+$('scan').onclick=async()=>{
+  if(!ready())return;
+  const ai=window.claude&&await window.claude.use('sample');
+  if(!ai){say('Automatic identification only works when this page is open on claude.ai. Use standard setup, then tap squares to fix them.');return;}
+  const img=warp(),x=img.getContext('2d');
+  x.font='bold 16px sans-serif';
+  for(let r=0;r<8;r++)for(let c=0;c<8;c++){const s=sq(c,r);x.fillStyle='#000';x.fillRect(c*80,r*80,24,18);x.fillStyle='#ff0';x.fillText(s,c*80+3,r*80+14);}
+  say('Looking at your pieces…');$('scan').disabled=true;
+  try{
+    const blob=await new Promise(r=>img.toBlob(r,'image/jpeg',.9));
+    const out=await ai.json('This is a flattened photo of a real chess board. Each square is labelled. Tall pieces may lean into the square above; assign each piece to the square where its base sits. List every piece you see. Reply only with JSON mapping square to a two-letter code: colour w or b, then p,n,b,r,q,k. Example: {"e1":"wk","d8":"bq"}',{images:[blob],modelTier:'complex'});
+    pos={};
+    for(const [s,v] of Object.entries(out))if(/^[a-h][1-8]$/.test(s)&&/^[wb][pnbrqk]$/.test(v))pos[s]={color:v[0],type:v[1]};
+    review();
+  }catch(e){say('I couldn’t read the board. Try brighter light and a higher camera angle, or use standard setup.');}
+  $('scan').disabled=false;
+};
+
+function fen(){
+  let rows=[];
+  for(let r=8;r;r--){let s='',n=0;for(const f of F){const p=pos[f+r];if(!p){n++;continue;}s+=(n||'')+(p.color==='w'?p.type.toUpperCase():p.type);n=0;}rows.push(s+(n||''));}
+  const is=(s,c,t)=>pos[s]&&pos[s].color===c&&pos[s].type===t;
+  let cs='';
+  if(is('e1','w','k'))cs+=(is('h1','w','r')?'K':'')+(is('a1','w','r')?'Q':'');
+  if(is('e8','b','k'))cs+=(is('h8','b','r')?'k':'')+(is('a8','b','r')?'q':'');
+  return rows.join('/')+' '+$('turn').value+' '+(cs||'-')+' - 0 1';
+}
+$('play').onclick=()=>{
+  const all=Object.values(pos),kings=c=>all.filter(p=>p.color===c&&p.type==='k').length;
+  const g=new Chess();
+  if(kings('w')!==1||kings('b')!==1||!g.load(fen())){say('The board needs exactly one White King and one Black King. Tap squares to fix it.');return;}
+  game=g;$('setup').hidden=$('review').hidden=true;$('game').hidden=false;$('list').textContent='';
+  $('again').hidden=!!src&&!!src.videoWidth||!src;
+  $('setup').hidden=true;
+  next();
+};
+
+const VAL={p:100,n:320,b:330,r:500,q:900,k:0};
+function score(){
+  let s=0;
+  game.board().forEach((row,r)=>row.forEach((p,c)=>{
+    if(!p)return;
+    const center=7-Math.abs(3.5-r)-Math.abs(3.5-c),adv=p.type==='p'?(p.color==='w'?6-r:r-1)*8:0;
+    const v=VAL[p.type]+(p.type==='k'?0:center*6)+adv;
+    s+=p.color===game.turn()?v:-v;
+  }));return s;
+}
+const ordered=()=>game.moves({verbose:true}).sort((a,b)=>(VAL[b.captured]||0)-(VAL[a.captured]||0));
+function search(d,a,b){
+  if(game.in_checkmate())return -99999-d;
+  if(game.in_draw()||game.in_stalemate())return 0;
+  if(!d)return score();
+  for(const m of ordered()){game.move(m);const v=-search(d-1,-b,-a);game.undo();if(v>=b)return b;if(v>a)a=v;}
+  return a;
+}
+function next(){
+  sel=hint=null;
+  if(game.game_over()){mode=game.mode='over';$('act').hidden=true;say(game.in_checkmate()?'Checkmate. '+(game.turn()===me?'The bot wins.':'You win!'):'The game is a draw.');render();return;}
+  $('act').hidden=false;
+  if(game.turn()===me){
+    mode=game.mode='mine';ref=pts.length===4?warp():null;
+    $('act').textContent='Read my move';
+    say((game.in_check()?'You’re in check. ':'')+'Your turn. Move on the real board, keep your hand clear, then tap Read my move (or tap the move below).');
+    render();return;
+  }
+  mode=game.mode='bot';$('act').textContent='Thinking…';say('Bot is thinking…');render();
+  setTimeout(()=>{
+    let best=-1e9;
+    for(const m of ordered()){game.move(m);const v=-search(+$('level').value-1,-1e9,-best+1)+Math.random()*4;game.undo();if(v>best){best=v;hint=m;}}
+    const m=hint,who=c=>c==='w'?'White':'Black';
+    $('act').textContent='I moved it for the bot';
+    let extra='';
+    if(m.captured)extra=' Remove the captured '+NAME[m.captured]+'.';
+    if(/[kq]/.test(m.flags))extra=' Castling: move the rook to the other side of the king too.';
+    if(m.promotion)extra+=' Swap the pawn for a Queen.';
+    say('Move the '+who(m.color)+' '+NAME[m.piece]+' from '+m.from+' to '+m.to+'.'+extra);
+    render();
+  },60);
+}
+function make(m){game.move({from:m.from,to:m.to,promotion:'q'});next();}
+function detect(){
+  if(!ref||pts.length<4){say('Tap your move on the board below instead.');return;}
+  const a=ref.getContext('2d').getImageData(0,0,640,640).data,b=warp().getContext('2d').getImageData(0,0,640,640).data,diff={};
+  for(let r=0;r<8;r++)for(let c=0;c<8;c++){
+    let t=0;for(let y=20;y<72;y+=2)for(let x=16;x<64;x+=2){const i=((r*80+y)*640+c*80+x)*4;for(let k=0;k<3;k++)t+=Math.abs(a[i+k]-b[i+k]);}
+    diff[sq(c,r)]=t/1872;
+  }
+  let best=null,top=0;
+  for(const m of game.moves({verbose:true})){
+    const v=Math.min(diff[m.from],diff[m.to])*2+diff[m.from]+diff[m.to];
+    if(v>top){top=v;best=m;}
+  }
+  if(!best||Math.min(diff[best.from],diff[best.to])<10){say('I didn’t see a move. Try again, or tap it on the board below.');return;}
+  hint=best;mode=game.mode='confirm';$('act').textContent='Yes, that’s my move';render();
+  say('I think you moved your '+NAME[best.piece]+' from '+best.from+' to '+best.to+'. If not, tap the right move below.');
+}
+$('act').onclick=()=>{
+  if(mode==='mine')detect();
+  else if(mode==='confirm')make(hint);
+  else if(mode==='bot'&&hint)make(hint);
+};
+function tap(s){
+  if(mode==='review'){
+    const cyc=[null];for(const c of 'wb')for(const t of 'pnbrqk')cyc.push({color:c,type:t});
+    const p=pos[s],i=p?cyc.findIndex(q=>q&&q.color===p.color&&q.type===p.type):0,n=cyc[(i+1)%13];
+    if(n)pos[s]=n;else delete pos[s];render();return;
+  }
+  if(mode!=='mine'&&mode!=='confirm')return;
+  const p=game.get(s);
+  if(p&&p.color===me){sel=s;hint=null;mode=game.mode='mine';$('act').textContent='Read my move';render();return;}
+  const m=sel&&game.moves({verbose:true}).find(m=>m.from===sel&&m.to===s);
+  if(m)make(m);
+}
+</script>
+</body>
+</html>
